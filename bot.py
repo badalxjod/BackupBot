@@ -42,7 +42,7 @@ from telethon.tl.types import (
 )
 
 # ─── Config ────────────────────────────────────────────────────────────────────
-BOT_TOKEN       = os.getenv("BOT_TOKEN", "YOUR_BOT_TOKEN_HERE")
+BOT_TOKEN       = os.getenv("BOT_TOKEN", "8999428100:AAGFHK3gRC5-xHLe3BTf1BgPGfR-sQIGD6k")
 BACKUP_ROOT     = Path(os.getenv("BACKUP_DIR", "./backups"))
 MAX_ZIP_MB      = 45          # Telegram bot max ~50 MB; stay safe
 PROGRESS_EVERY  = 5           # Edit progress message every N dialogs
