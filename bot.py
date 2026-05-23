@@ -1,12 +1,23 @@
 #!/usr/bin/env python3
 """
-╔══════════════════════════════════════════════╗
-║     TELEGRAM BACKUP BOT  —  v3.0             ║
-║  Text-only backup · ZIP delivery · Multi-user ║
-╚══════════════════════════════════════════════╝
+╔═══════════════════════════════════════════════════════════╗
+║         TELEGRAM BACKUP BOT  —  v4.0  FINAL              ║
+║   StringSession based — NO VPS login block ever           ║
+║   Text-only backup · Auto ZIP · Progress updates          ║
+╚═══════════════════════════════════════════════════════════╝
 
-Dependencies:
-    pip install python-telegram-bot==20.7 telethon asyncio
+HOW IT WORKS:
+  1. User runs session_gen.py on their PHONE/PC (not VPS)
+  2. Gets a StringSession string
+  3. Sends API ID + API Hash + StringSession to this bot
+  4. Bot uses StringSession to backup — no IP block, ever
+
+INSTALL:
+    pip install python-telegram-bot==20.7 telethon
+
+RUN:
+    export BOT_TOKEN="your_bot_token"
+    python3 bot.py
 """
 
 import asyncio
@@ -20,9 +31,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import Update
 from telegram.constants import ParseMode, ChatAction
-from telegram.error import BadRequest, TimedOut
+from telegram.error import BadRequest, NetworkError, TimedOut
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -42,31 +53,25 @@ from telethon.tl.types import (
 )
 
 # ─── Config ────────────────────────────────────────────────────────────────────
-BOT_TOKEN       = os.getenv("BOT_TOKEN", "8999428100:AAGFHK3gRC5-xHLe3BTf1BgPGfR-sQIGD6k")
-BACKUP_ROOT     = Path(os.getenv("BACKUP_DIR", "./backups"))
-MAX_ZIP_MB      = 45          # Telegram bot max ~50 MB; stay safe
-PROGRESS_EVERY  = 5           # Edit progress message every N dialogs
-SESSION_DIR     = Path("./sessions")
-LOG_LEVEL       = logging.INFO
+BOT_TOKEN      = os.getenv("BOT_TOKEN", "8999428100:AAGFHK3gRC5-xHLe3BTf1BgPGfR-sQIGD6k")
+BACKUP_ROOT    = Path(os.getenv("BACKUP_DIR", "./backups"))
+SESSION_DIR    = Path("./sessions")
+MAX_ZIP_MB     = 45       # Telegram Bot API hard limit ~50 MB
+PROGRESS_EVERY = 10       # Update progress message every N dialogs
+MSG_BATCH      = 200      # Messages to fetch per Telethon request
 
-# ─── Conversation states ───────────────────────────────────────────────────────
-(
-    S_API_ID,
-    S_API_HASH,
-    S_PHONE,
-    S_OTP,
-    S_2FA,
-) = range(5)
+# ─── States ────────────────────────────────────────────────────────────────────
+S_API_ID, S_API_HASH, S_SESSION = range(3)
 
-# ─── Per-user runtime state ───────────────────────────────────────────────────
-# user_id → { client, api_id, api_hash, phone, phone_hash,
-#             backup_dir, progress_msg_id, task, chat_id }
+# ─── Runtime user state ────────────────────────────────────────────────────────
+# uid → {api_id, api_hash, session_str, client, backup_dir, task, chat_id}
 USERS: dict[int, dict] = {}
 
 # ─── Logging ───────────────────────────────────────────────────────────────────
 logging.basicConfig(
-    format="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
-    level=LOG_LEVEL,
+    format="%(asctime)s | %(levelname)-8s | %(message)s",
+    datefmt="%H:%M:%S",
+    level=logging.INFO,
 )
 log = logging.getLogger("BackupBot")
 logging.getLogger("telethon").setLevel(logging.WARNING)
@@ -76,34 +81,33 @@ BACKUP_ROOT.mkdir(parents=True, exist_ok=True)
 SESSION_DIR.mkdir(parents=True, exist_ok=True)
 
 
-# ═══════════════════════════════════════════════════════════════════════════════
-#  HELPERS
-# ═══════════════════════════════════════════════════════════════════════════════
+# ══════════════════════════════════════════════════════════════════════════════
+#  UTILS
+# ══════════════════════════════════════════════════════════════════════════════
 
-def ts_utc(dt) -> str:
+def utc_str(dt) -> str:
     if not dt:
         return ""
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     return dt.isoformat()
 
-def human_ts(dt) -> str:
+def human_dt(dt) -> str:
     return dt.strftime("%Y-%m-%d %H:%M:%S") if dt else ""
 
-def safe_folder(name: str) -> str:
-    ok = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 _-.()")
-    return "".join(c if c in ok else "_" for c in name).strip()[:72] or "unnamed"
+def safe_fname(name: str) -> str:
+    ok = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+             "0123456789 _-.()")
+    return "".join(c if c in ok else "_" for c in (name or "")).strip()[:72] or "unnamed"
 
-def dialog_type(entity) -> str:
-    if isinstance(entity, User):
-        return "bot" if entity.bot else "private"
-    if isinstance(entity, Chat):
-        return "group"
-    if isinstance(entity, Channel):
-        return "channel" if entity.broadcast else "supergroup"
+def entity_type(e) -> str:
+    if isinstance(e, User):       return "bot" if e.bot else "private"
+    if isinstance(e, Chat):       return "group"
+    if isinstance(e, Channel):    return "channel" if e.broadcast else "supergroup"
     return "unknown"
 
-def media_label(msg) -> Optional[str]:
+def media_note(msg) -> Optional[str]:
+    """Return a human-readable note if msg has media; None if text-only."""
     if msg.media is None:
         return None
     MAP = {
@@ -113,111 +117,133 @@ def media_label(msg) -> Optional[str]:
         MessageMediaPoll:     "📊 Poll",
         MessageMediaContact:  "👤 Contact",
         MessageMediaVenue:    "🏠 Venue",
-        MessageMediaWebPage:  None,          # just keep text/URL
+        MessageMediaWebPage:  None,   # inline preview — keep text only
     }
     for cls, label in MAP.items():
         if isinstance(msg.media, cls):
-            return f"[Media — {label} — not downloaded]" if label else None
+            return f"[{label} — not downloaded]" if label else None
     return "[Media — not downloaded]"
 
-def progress_bar(done: int, total: int, width: int = 16) -> str:
+def pbar(done: int, total: int, w: int = 18) -> str:
     if total == 0:
-        return "▓" * width
-    filled = int(width * done / total)
-    return "▓" * filled + "░" * (width - filled)
+        return "▓" * w
+    n = int(w * done / total)
+    return "▓" * n + "░" * (w - n)
 
-def fmt_size(path: Path) -> str:
-    try:
-        mb = path.stat().st_size / 1_048_576
-        return f"{mb:.1f} MB"
-    except Exception:
-        return "? MB"
+def fmt_eta(seconds: float) -> str:
+    if seconds < 10:
+        return "almost done!"
+    h, rem = divmod(int(seconds), 3600)
+    m, s   = divmod(rem, 60)
+    if h:
+        return f"{h}h {m}m"
+    if m:
+        return f"{m}m {s}s"
+    return f"{s}s"
 
 async def safe_edit(bot, chat_id: int, msg_id: int, text: str):
-    """Edit a message, silently ignoring 'not modified' errors."""
-    try:
-        await bot.edit_message_text(
-            chat_id=chat_id, message_id=msg_id,
-            text=text, parse_mode=ParseMode.HTML,
-        )
-    except BadRequest as e:
-        if "not modified" not in str(e).lower():
-            log.warning("edit failed: %s", e)
-    except Exception as e:
-        log.warning("edit failed: %s", e)
+    """Edit message — silently ignore 'not modified' and network blips."""
+    for _ in range(3):
+        try:
+            await bot.edit_message_text(
+                chat_id=chat_id, message_id=msg_id,
+                text=text, parse_mode=ParseMode.HTML,
+            )
+            return
+        except BadRequest as e:
+            if "not modified" in str(e).lower():
+                return
+            log.debug("edit BadRequest: %s", e)
+            return
+        except (NetworkError, TimedOut):
+            await asyncio.sleep(2)
+        except Exception as e:
+            log.debug("edit failed: %s", e)
+            return
 
-def cleanup_user(uid: int):
-    """Remove in-memory state for a user (keep backup files)."""
+def cleanup(uid: int):
     state = USERS.pop(uid, {})
     client: TelegramClient = state.get("client")
     if client and client.is_connected():
         asyncio.create_task(client.disconnect())
 
 
-# ═══════════════════════════════════════════════════════════════════════════════
+# ══════════════════════════════════════════════════════════════════════════════
 #  BACKUP ENGINE
-# ═══════════════════════════════════════════════════════════════════════════════
+# ══════════════════════════════════════════════════════════════════════════════
 
-async def fetch_all_messages(client: TelegramClient, entity) -> list[dict]:
-    """Download all text messages for one entity, return list of dicts."""
-    msgs = []
+async def collect_messages(client: TelegramClient, entity) -> list[dict]:
+    """
+    Fetch ALL messages for one entity.
+    Returns list of dicts (text only — media gets a placeholder note).
+    Handles FloodWait automatically.
+    """
     sender_cache: dict[int, str] = {}
 
-    async def sender_name(msg) -> tuple:
-        if msg.sender_id is None:
+    async def resolve_name(sender_id: Optional[int]) -> tuple:
+        if sender_id is None:
             return None, "Unknown"
-        sid = msg.sender_id
-        if sid in sender_cache:
-            return sid, sender_cache[sid]
-        for attempt in range(3):
+        if sender_id in sender_cache:
+            return sender_id, sender_cache[sender_id]
+        for _ in range(4):
             try:
-                s = await client.get_entity(sid)
-                if isinstance(s, User):
-                    parts = [s.first_name or "", s.last_name or ""]
-                    name = " ".join(p for p in parts if p).strip() or s.username or str(sid)
+                ent = await client.get_entity(sender_id)
+                if isinstance(ent, User):
+                    parts = [ent.first_name or "", ent.last_name or ""]
+                    name  = " ".join(p for p in parts if p).strip()
+                    name  = name or ent.username or str(sender_id)
                 else:
-                    name = getattr(s, "title", None) or str(sid)
+                    name = getattr(ent, "title", None) or str(sender_id)
                 break
             except errors.FloodWaitError as e:
                 await asyncio.sleep(e.seconds + 2)
             except Exception:
-                name = str(sid)
+                name = str(sender_id)
                 break
         else:
-            name = str(sid)
-        sender_cache[sid] = name
-        return sid, name
+            name = str(sender_id)
+        sender_cache[sender_id] = name
+        return sender_id, name
 
-    # Gather all messages (with FloodWait retry)
-    raw: list = []
-    for attempt in range(5):
+    # ── Fetch raw messages with retry ────────────────────────────────────────
+    raw = []
+    for attempt in range(6):
         try:
-            async for m in client.iter_messages(entity, reverse=True):
+            async for m in client.iter_messages(
+                entity, reverse=True, wait_time=1
+            ):
                 raw.append(m)
             break
         except errors.FloodWaitError as e:
-            await asyncio.sleep(e.seconds + 2)
+            log.info("FloodWait %ss on iter_messages", e.seconds)
+            await asyncio.sleep(e.seconds + 3)
+        except (errors.ChannelPrivateError, errors.ChatAdminRequiredError):
+            break   # No access — return empty
         except Exception as e:
-            log.warning("iter_messages error: %s", e)
-            break
+            log.warning("iter_messages attempt %d failed: %s", attempt, e)
+            if attempt == 5:
+                break
+            await asyncio.sleep(5)
 
+    # ── Process ──────────────────────────────────────────────────────────────
+    result = []
     for msg in raw:
-        label  = media_label(msg)
-        is_med = label is not None
+        note   = media_note(msg)
+        is_med = note is not None
         text   = (msg.message or "").strip()
 
         if is_med and not text:
-            display = label
+            display = note
         elif is_med and text:
-            display = f"{text}\n{label}"
+            display = f"{text}\n{note}"
         else:
             display = text
 
-        sid, sname = await sender_name(msg)
+        sid, sname = await resolve_name(msg.sender_id)
 
-        msgs.append({
+        result.append({
             "id":          msg.id,
-            "date":        ts_utc(msg.date),
+            "date":        utc_str(msg.date),
             "sender_id":   sid,
             "sender_name": sname,
             "text":        display,
@@ -225,33 +251,60 @@ async def fetch_all_messages(client: TelegramClient, entity) -> list[dict]:
             "is_media":    is_med,
         })
 
-    return msgs
+    return result
+
+
+def write_dialog(folder: Path, msgs: list[dict]):
+    """Write messages.json + messages.txt to folder."""
+    folder.mkdir(parents=True, exist_ok=True)
+
+    with open(folder / "messages.json", "w", encoding="utf-8") as f:
+        json.dump(msgs, f, ensure_ascii=False, indent=2)
+
+    lines = []
+    for m in msgs:
+        ts   = m["date"][:19].replace("T", " ")
+        name = m["sender_name"]
+        body = m["text"] or "(empty)"
+        lines.append(f"[{ts}] {name}: {body}")
+
+    with open(folder / "messages.txt", "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+
+
+def create_zip(src: Path, dest: Path):
+    """Blocking — run in executor thread."""
+    with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        for file in src.rglob("*"):
+            if file.is_file():
+                zf.write(file, file.relative_to(src.parent))
 
 
 async def run_backup(uid: int, app: Application):
     """
-    Full backup coroutine.  Runs as a background asyncio task.
-    Sends progress updates via Telegram messages.
-    Sends ZIP file on completion.
+    Main backup coroutine — runs as background asyncio Task.
+    Posts progress updates and delivers ZIP via Telegram.
     """
-    state    = USERS.get(uid)
+    state = USERS.get(uid)
     if not state:
         return
 
-    bot      = app.bot
-    chat_id  = state["chat_id"]
-    client   = state["client"]
+    bot        = app.bot
+    chat_id    = state["chat_id"]
+    client     = state["client"]
     backup_dir = state["backup_dir"]
+    loop       = asyncio.get_event_loop()
 
-    async def send(text: str, **kw) -> int:
-        m = await bot.send_message(chat_id, text, parse_mode=ParseMode.HTML, **kw)
+    # ── Helper shorthands ─────────────────────────────────────────────────────
+    async def send(text: str) -> int:
+        m = await bot.send_message(chat_id, text, parse_mode=ParseMode.HTML)
         return m.message_id
 
-    async def edit(msg_id: int, text: str):
-        await safe_edit(bot, chat_id, msg_id, text)
+    async def edit(mid: int, text: str):
+        await safe_edit(bot, chat_id, mid, text)
 
-    # ── Fetch dialog list ────────────────────────────────────────────────
-    status_id = await send("⏳ <b>Saare dialogs fetch ho rahe hain...</b>")
+    # ── Step 1: Gather all dialogs ────────────────────────────────────────────
+    scan_id = await send("⏳ <b>Saare chats scan ho rahe hain...</b>")
 
     dialogs = []
     for attempt in range(5):
@@ -262,62 +315,52 @@ async def run_backup(uid: int, app: Application):
         except errors.FloodWaitError as e:
             await asyncio.sleep(e.seconds + 2)
         except Exception as e:
-            await edit(status_id, f"❌ <b>Dialog fetch failed:</b> {e}")
-            cleanup_user(uid)
+            await edit(scan_id,
+                f"❌ <b>Dialogs fetch karne mein error:</b>\n<code>{e}</code>\n\n"
+                f"/start se dobara try karo.")
+            cleanup(uid)
             return
 
-    total_dialogs = len(dialogs)
-    await edit(
-        status_id,
-        f"✅ <b>{total_dialogs} dialogs mile!</b>\n"
-        f"⚡ <b>Backup shuru ho raha hai...</b>\n\n"
-        f"<i>Bhai yeh kuch time lega — chill karo ☕</i>"
-    )
+    total = len(dialogs)
+    await edit(scan_id,
+        f"✅ <b>{total} chats mile!</b>\n"
+        f"⚡ Backup shuru ho raha hai — please wait...")
 
-    # ── Per-dialog backup ────────────────────────────────────────────────
-    prog_id  = await send(
+    # ── Step 2: Per-dialog backup ─────────────────────────────────────────────
+    prog_id = await send(
         f"📦 <b>Backup Progress</b>\n\n"
-        f"{progress_bar(0, total_dialogs)} 0%\n"
-        f"0 / {total_dialogs} dialogs\n"
-        f"0 messages backed up"
+        f"<code>{pbar(0, total)} 0%</code>\n"
+        f"<b>0 / {total}</b> chats done\n"
+        f"<b>0</b> messages saved\n"
+        f"⏱ ETA: calculating..."
     )
 
-    index_dialogs  = []
-    total_messages = 0
-    failed         = []
-    start_time     = time.time()
+    index_records = []
+    total_msgs    = 0
+    failed        = []
+    t0            = time.time()
 
     for idx, dialog in enumerate(dialogs, 1):
-        entity  = dialog.entity
-        dtype   = dialog_type(entity)
-        name    = dialog.name or "Unnamed"
-        uname   = getattr(entity, "username", None) or ""
-        eid     = getattr(entity, "id", None)
-        folder  = backup_dir / f"{idx:04d}_{safe_folder(name)}"
+        entity = dialog.entity
+        dtype  = entity_type(entity)
+        name   = dialog.name or "Unnamed"
+        uname  = getattr(entity, "username", None) or ""
+        eid    = getattr(entity, "id", None)
+        folder = backup_dir / f"{idx:04d}_{safe_fname(name)}"
 
-        # Fetch messages
         try:
-            msgs = await fetch_all_messages(client, entity)
+            msgs = await collect_messages(client, entity)
         except Exception as e:
             log.warning("Dialog '%s' failed: %s", name, e)
             failed.append(name)
             msgs = []
 
-        # Write files
         if msgs:
-            folder.mkdir(parents=True, exist_ok=True)
-            with open(folder / "messages.json", "w", encoding="utf-8") as f:
-                json.dump(msgs, f, ensure_ascii=False, indent=2)
-            txt_lines = [
-                f"[{m['date'][:19].replace('T',' ')}] {m['sender_name']}: {m['text'] or '(empty)'}"
-                for m in msgs
-            ]
-            with open(folder / "messages.txt", "w", encoding="utf-8") as f:
-                f.write("\n".join(txt_lines))
+            await loop.run_in_executor(None, write_dialog, folder, msgs)
 
-        count = len(msgs)
-        total_messages += count
-        index_dialogs.append({
+        count      = len(msgs)
+        total_msgs += count
+        index_records.append({
             "name":          name,
             "username":      uname,
             "id":            eid,
@@ -326,162 +369,151 @@ async def run_backup(uid: int, app: Application):
             "folder":        folder.name,
         })
 
-        # Update progress every N dialogs
-        if idx % PROGRESS_EVERY == 0 or idx == total_dialogs:
-            pct     = int(100 * idx / total_dialogs)
-            elapsed = time.time() - start_time
-            eta     = (elapsed / idx) * (total_dialogs - idx) if idx else 0
-            eta_str = f"{int(eta//60)}m {int(eta%60)}s" if eta > 5 else "almost done!"
+        # ── Progress update ───────────────────────────────────────────────────
+        if idx % PROGRESS_EVERY == 0 or idx == total:
+            elapsed = time.time() - t0
+            speed   = idx / elapsed if elapsed > 0 else 1
+            eta     = (total - idx) / speed
+            pct     = int(100 * idx / total)
 
-            await edit(
-                prog_id,
+            await edit(prog_id,
                 f"📦 <b>Backup Progress</b>\n\n"
-                f"<code>{progress_bar(idx, total_dialogs)} {pct}%</code>\n"
-                f"✅ <b>{idx} / {total_dialogs}</b> dialogs done\n"
-                f"💬 <b>{total_messages:,}</b> messages backed up\n"
-                f"⏱ ETA: <b>{eta_str}</b>\n"
-                f"📂 Current: <i>{name[:40]}</i>"
-                + (f"\n⚠️ <b>{len(failed)} failed</b>" if failed else "")
+                f"<code>{pbar(idx, total)} {pct}%</code>\n"
+                f"✅ <b>{idx} / {total}</b> chats done\n"
+                f"💬 <b>{total_msgs:,}</b> messages saved\n"
+                f"⏱ ETA: <b>{fmt_eta(eta)}</b>\n"
+                f"📂 <i>{name[:45]}</i>"
+                + (f"\n⚠️ {len(failed)} failed" if failed else "")
             )
 
-    # ── Write INDEX.json ─────────────────────────────────────────────────
-    me = await client.get_me()
-    my_name  = f"{me.first_name or ''} {me.last_name or ''}".strip() or me.username or str(me.id)
+    # ── Step 3: Write INDEX.json ──────────────────────────────────────────────
+    me      = await client.get_me()
+    my_name = (
+        f"{me.first_name or ''} {me.last_name or ''}".strip()
+        or me.username or str(me.id)
+    )
+    elapsed_total = time.time() - t0
+    mins, secs    = divmod(int(elapsed_total), 60)
 
     index = {
         "owner_name":     my_name,
         "owner_id":       me.id,
         "owner_username": me.username or "",
-        "backup_date":    ts_utc(datetime.now(timezone.utc)),
-        "total_dialogs":  total_dialogs,
-        "total_messages": total_messages,
-        "dialogs":        index_dialogs,
+        "backup_date":    utc_str(datetime.now(timezone.utc)),
+        "total_dialogs":  total,
+        "total_messages": total_msgs,
+        "dialogs":        index_records,
     }
     with open(backup_dir / "INDEX.json", "w", encoding="utf-8") as f:
         json.dump(index, f, ensure_ascii=False, indent=2)
 
-    elapsed_total = time.time() - start_time
-    mins = int(elapsed_total // 60)
-    secs = int(elapsed_total % 60)
-
-    # ── Final progress message ───────────────────────────────────────────
-    await edit(
-        prog_id,
+    await edit(prog_id,
         f"✅ <b>Backup Complete!</b>\n\n"
-        f"<code>{progress_bar(total_dialogs, total_dialogs)} 100%</code>\n"
-        f"📁 <b>{total_dialogs}</b> dialogs\n"
-        f"💬 <b>{total_messages:,}</b> messages\n"
+        f"<code>{pbar(total, total)} 100%</code>\n"
+        f"📁 <b>{total}</b> chats\n"
+        f"💬 <b>{total_msgs:,}</b> messages\n"
         f"⏱ Time: <b>{mins}m {secs}s</b>"
-        + (f"\n⚠️ <b>{len(failed)} dialogs failed</b>" if failed else "")
+        + (f"\n⚠️ {len(failed)} chats skip hue" if failed else "")
     )
 
-    # ── Create ZIP ───────────────────────────────────────────────────────
-    zip_msg_id = await send("🗜 <b>ZIP file bana raha hoon...</b>")
-
-    zip_path = backup_dir.parent / f"backup_{uid}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.zip"
+    # ── Step 4: Create ZIP ────────────────────────────────────────────────────
+    zip_id   = await send("🗜 <b>ZIP file ban rahi hai...</b>")
+    zip_path = BACKUP_ROOT / f"backup_{uid}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.zip"
 
     try:
-        await asyncio.get_event_loop().run_in_executor(
-            None, _make_zip, backup_dir, zip_path
-        )
+        await loop.run_in_executor(None, create_zip, backup_dir, zip_path)
     except Exception as e:
-        await edit(zip_msg_id, f"❌ <b>ZIP creation failed:</b> {e}")
-        cleanup_user(uid)
+        await edit(zip_id, f"❌ <b>ZIP nahi ban payi:</b> <code>{e}</code>")
+        cleanup(uid)
         return
 
-    zip_size_mb = zip_path.stat().st_size / 1_048_576
-    await edit(
-        zip_msg_id,
-        f"✅ <b>ZIP ready!</b>  ({zip_size_mb:.1f} MB)\n"
-        f"📤 <b>Send ho raha hai...</b>"
-    )
+    zip_mb = zip_path.stat().st_size / 1_048_576
+    await edit(zip_id,
+        f"✅ <b>ZIP ready!</b> ({zip_mb:.1f} MB)\n📤 Send ho rahi hai...")
 
-    # ── Send ZIP ─────────────────────────────────────────────────────────
-    if zip_size_mb <= MAX_ZIP_MB:
-        try:
-            await bot.send_chat_action(chat_id, ChatAction.UPLOAD_DOCUMENT)
-            with open(zip_path, "rb") as zf:
-                await bot.send_document(
-                    chat_id=chat_id,
-                    document=zf,
-                    filename=zip_path.name,
-                    caption=(
-                        f"🎉 <b>Aapka Telegram backup ready hai!</b>\n\n"
-                        f"👤 Account: <b>{my_name}</b>\n"
-                        f"📁 Dialogs: <b>{total_dialogs}</b>\n"
-                        f"💬 Messages: <b>{total_messages:,}</b>\n"
-                        f"📦 Size: <b>{zip_size_mb:.1f} MB</b>\n"
-                        f"⏱ Time taken: <b>{mins}m {secs}s</b>"
-                        + (f"\n⚠️ {len(failed)} dialogs skip hue (errors)" if failed else "")
-                    ),
-                    parse_mode=ParseMode.HTML,
-                )
-            await edit(zip_msg_id, "✅ <b>ZIP send ho gaya! Upar dekho 👆</b>")
-        except Exception as e:
-            log.error("Send ZIP failed: %s", e)
-            await edit(
-                zip_msg_id,
-                f"⚠️ <b>ZIP send nahi hua ({zip_size_mb:.1f} MB).</b>\n\n"
-                f"VPS pe file yahan hai:\n<code>{zip_path.resolve()}</code>"
-            )
+    # ── Step 5: Send ZIP ──────────────────────────────────────────────────────
+    if zip_mb <= MAX_ZIP_MB:
+        for attempt in range(3):
+            try:
+                await bot.send_chat_action(chat_id, ChatAction.UPLOAD_DOCUMENT)
+                with open(zip_path, "rb") as zf:
+                    await bot.send_document(
+                        chat_id=chat_id,
+                        document=zf,
+                        filename=zip_path.name,
+                        caption=(
+                            f"🎉 <b>Aapka backup ready hai!</b>\n\n"
+                            f"👤 <b>{my_name}</b>"
+                            + (f" (@{me.username})" if me.username else "")
+                            + f"\n📁 {total} chats\n"
+                            f"💬 {total_msgs:,} messages\n"
+                            f"📦 {zip_mb:.1f} MB\n"
+                            f"⏱ {mins}m {secs}s"
+                            + (f"\n⚠️ {len(failed)} chats skip hue" if failed else "")
+                        ),
+                        parse_mode=ParseMode.HTML,
+                        read_timeout=120,
+                        write_timeout=120,
+                        connect_timeout=30,
+                    )
+                await edit(zip_id, "✅ <b>ZIP send ho gayi! Upar dekho ☝️</b>")
+                break
+            except (TimedOut, NetworkError) as e:
+                if attempt == 2:
+                    await edit(zip_id,
+                        f"⚠️ <b>Network error, send nahi hua.</b>\n"
+                        f"VPS pe ZIP hai:\n<code>{zip_path.resolve()}</code>")
+                else:
+                    await asyncio.sleep(5)
+            except Exception as e:
+                await edit(zip_id,
+                    f"❌ <b>Send failed:</b> <code>{e}</code>\n\n"
+                    f"VPS pe ZIP hai:\n<code>{zip_path.resolve()}</code>")
+                break
     else:
-        # Too large for bot API — tell user where to find it
-        await edit(
-            zip_msg_id,
-            f"⚠️ <b>ZIP bohot bada hai ({zip_size_mb:.1f} MB) — Telegram limit 50 MB hai.</b>\n\n"
-            f"VPS pe manually download karo:\n"
-            f"<code>scp user@your-vps:{zip_path.resolve()} .</code>\n\n"
-            f"Ya direct backup folder:\n"
-            f"<code>{backup_dir.resolve()}</code>"
-        )
+        await edit(zip_id,
+            f"⚠️ <b>ZIP {zip_mb:.1f} MB — Telegram limit 50 MB hai.</b>\n\n"
+            f"VPS se manually download karo:\n"
+            f"<code>scp user@YOUR_VPS_IP:{zip_path.resolve()} ~/Desktop/</code>\n\n"
+            f"Ya SCP GUI (Cyberduck/WinSCP) use karo.")
 
-    # ── Cleanup ──────────────────────────────────────────────────────────
+    # ── Cleanup ───────────────────────────────────────────────────────────────
     try:
-        shutil.rmtree(backup_dir)   # remove unzipped folder
+        shutil.rmtree(backup_dir)
     except Exception:
         pass
-    # Keep the ZIP for a while; user can manually delete
-
     await client.disconnect()
-    cleanup_user(uid)
+    cleanup(uid)
+    log.info("Backup done for uid=%s", uid)
 
 
-def _make_zip(source_dir: Path, zip_path: Path):
-    """Blocking ZIP creation — run in executor."""
-    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-        for file in source_dir.rglob("*"):
-            if file.is_file():
-                zf.write(file, file.relative_to(source_dir.parent))
-
-
-# ═══════════════════════════════════════════════════════════════════════════════
+# ══════════════════════════════════════════════════════════════════════════════
 #  CONVERSATION HANDLERS
-# ═══════════════════════════════════════════════════════════════════════════════
+# ══════════════════════════════════════════════════════════════════════════════
 
-START_TEXT = """
-👋 <b>Telegram Backup Bot mein swagat hai!</b>
+START_MSG = """👋 <b>Telegram Backup Bot mein swagat hai!</b>
 
-Main aapke <b>Telegram account ka poora backup</b> le lunga aur ek ZIP file de dunga.
+Main aapke poore Telegram account ka backup lunga — saare chats, groups, channels — aur ek ZIP file de dunga.
 
+━━━━━━━━━━━━━━━━━━━━
 📋 <b>Kya backup hoga:</b>
-✅ Saare private chats
-✅ Groups &amp; Supergroups
-✅ Channels
-✅ Bots ke saath chats
-✅ Saare text messages
-❌ Photos/Videos/Files <i>(sirf placeholder save hoga)</i>
+✅ Private chats, Groups, Channels, Bots
+✅ Saare text messages (purane bhi)
+❌ Photos/Videos — sirf text note save hoga
 
 🔐 <b>Security:</b>
-• Aapki credentials sirf backup ke liye use hogi
-• Backup hone ke baad session delete ho jaayega
-• Sab kuch aapke apne VPS pe run ho raha hai
+• Session string sirf aapke VPS pe use hoti hai
+• Koi bhi credential save nahi hota permanently
+━━━━━━━━━━━━━━━━━━━━
 
-━━━━━━━━━━━━━━━━━━━━━━
-👇 <b>Shuru karte hain!</b>
+<b>Step 1:</b> Pehle <code>session_gen.py</code> apne PHONE ya LOCAL PC pe chalao:
+<pre>pip install telethon
+python3 session_gen.py</pre>
+Yeh ek lambi string dega — woh bot ko bhejni hai.
 
-Pehle apna <b>API ID</b> bhejo.
-<i>(my.telegram.org/apps pe milega)</i>
-"""
+<b>Abhi apna API ID bhejo:</b>
+<i>(my.telegram.org/apps pe milega)</i>"""
+
 
 async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
     uid = update.effective_user.id
@@ -489,14 +521,14 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
     # Cancel any existing session
     if uid in USERS:
         old = USERS.pop(uid)
-        c = old.get("client")
+        c   = old.get("client")
         if c and c.is_connected():
             await c.disconnect()
-        task = old.get("task")
-        if task and not task.done():
-            task.cancel()
+        t = old.get("task")
+        if t and not t.done():
+            t.cancel()
 
-    await update.message.reply_text(START_TEXT, parse_mode=ParseMode.HTML)
+    await update.message.reply_text(START_MSG, parse_mode=ParseMode.HTML)
     return S_API_ID
 
 
@@ -506,19 +538,21 @@ async def got_api_id(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
 
     try:
         api_id = int(text)
+        if api_id <= 0:
+            raise ValueError
     except ValueError:
         await update.message.reply_text(
-            "❌ <b>API ID sirf number hona chahiye!</b>\n"
-            "Dobara bhejo (e.g. <code>12345678</code>)",
+            "❌ <b>API ID sirf positive number hona chahiye!</b>\n"
+            "Example: <code>12345678</code>\n\nDobara bhejo:",
             parse_mode=ParseMode.HTML,
         )
         return S_API_ID
 
     USERS[uid] = {"api_id": api_id, "chat_id": update.effective_chat.id}
     await update.message.reply_text(
-        f"✅ API ID saved: <code>{api_id}</code>\n\n"
+        f"✅ <b>API ID:</b> <code>{api_id}</code>\n\n"
         f"Ab apna <b>API Hash</b> bhejo:\n"
-        f"<i>(32-character hex string)</i>",
+        f"<i>(32-character hex string — my.telegram.org/apps pe milega)</i>",
         parse_mode=ParseMode.HTML,
     )
     return S_API_HASH
@@ -528,287 +562,149 @@ async def got_api_hash(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
     uid      = update.effective_user.id
     api_hash = update.message.text.strip()
 
+    # Delete for security
+    try:
+        await update.message.delete()
+    except Exception:
+        pass
+
     if len(api_hash) != 32 or not all(c in "0123456789abcdefABCDEF" for c in api_hash):
-        await update.message.reply_text(
-            "❌ <b>API Hash galat lagta hai!</b>\n"
-            "32-character hex hona chahiye.\n"
-            "Dobara bhejo:",
+        await ctx.bot.send_message(
+            update.effective_chat.id,
+            "❌ <b>API Hash galat hai!</b>\n"
+            "32-character hex string hona chahiye.\n"
+            "<i>(Message delete kar diya security ke liye)</i>\n\n"
+            "Dobara sahi hash bhejo:",
             parse_mode=ParseMode.HTML,
         )
         return S_API_HASH
 
     USERS[uid]["api_hash"] = api_hash
-    # Delete the hash message for security
+    await ctx.bot.send_message(
+        update.effective_chat.id,
+        "✅ <b>API Hash saved!</b> <i>(deleted for security)</i>\n\n"
+        "Ab apna <b>StringSession</b> bhejo.\n\n"
+        "Agar abhi tak generate nahi kiya:\n"
+        "<pre>pip install telethon\npython3 session_gen.py</pre>\n"
+        "Woh lambi string yahan paste karo 👇",
+        parse_mode=ParseMode.HTML,
+    )
+    return S_SESSION
+
+
+async def got_session(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    uid        = update.effective_user.id
+    session_str = update.message.text.strip()
+    state      = USERS.get(uid, {})
+
+    # Delete for security
     try:
         await update.message.delete()
     except Exception:
         pass
 
-    await ctx.bot.send_message(
-        update.effective_chat.id,
-        "✅ API Hash saved! <i>(message delete kar diya security ke liye)</i>\n\n"
-        "Ab apna <b>Phone Number</b> bhejo:\n"
-        "Format: <code>+919876543210</code>",
-        parse_mode=ParseMode.HTML,
-    )
-    return S_PHONE
-
-
-async def got_phone(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
-    uid   = update.effective_user.id
-    phone = update.message.text.strip()
-
-    if not phone.startswith("+") or not phone[1:].isdigit() or len(phone) < 8:
-        await update.message.reply_text(
-            "❌ <b>Phone number galat format!</b>\n"
-            "Country code ke saath bhejo: <code>+919876543210</code>",
+    if len(session_str) < 50:
+        await ctx.bot.send_message(
+            update.effective_chat.id,
+            "❌ <b>Session string bahut choti hai!</b>\n"
+            "<i>(Deleted for security)</i>\n\n"
+            "session_gen.py se generate karo aur woh lambi string paste karo:",
             parse_mode=ParseMode.HTML,
         )
-        return S_PHONE
+        return S_SESSION
 
-    state    = USERS[uid]
+    wait_id = (await ctx.bot.send_message(
+        update.effective_chat.id,
+        "🔐 <b>Session verify ho raha hai...</b>\n"
+        "<i>(Connecting to Telegram)</i>",
+        parse_mode=ParseMode.HTML,
+    )).message_id
+
     api_id   = state["api_id"]
     api_hash = state["api_hash"]
 
-    # Create Telethon client
-    session_path = str(SESSION_DIR / f"user_{uid}")
-    client = TelegramClient(session_path, api_id, api_hash)
+    # Create client with StringSession
+    try:
+        client = TelegramClient(
+            StringSession(session_str),
+            api_id,
+            api_hash,
+            device_model="Desktop",
+            system_version="Windows 10",
+            app_version="4.8.1",
+            lang_code="en",
+            system_lang_code="en-US",
+        )
+        await client.connect()
+    except Exception as e:
+        await safe_edit(ctx.bot, update.effective_chat.id, wait_id,
+            f"❌ <b>Client create karne mein error:</b>\n<code>{e}</code>\n\n"
+            f"API ID/Hash sahi hain? /start se dobara try karo.")
+        return ConversationHandler.END
 
-    wait_msg = await update.message.reply_text(
-        "⏳ <b>Connecting to Telegram...</b>",
-        parse_mode=ParseMode.HTML,
-    )
-
+    # Verify session is authorized
     for attempt in range(3):
         try:
-            await client.connect()
-            result = await client.send_code_request(phone)
-            state["client"]     = client
-            state["phone"]      = phone
-            state["phone_hash"] = result.phone_code_hash
-            await safe_edit(
-                ctx.bot, update.effective_chat.id, wait_msg.message_id,
-                f"✅ <b>OTP bheja gaya!</b>\n\n"
-                f"📱 Number: <code>{phone}</code>\n\n"
-                f"Telegram app ya SMS check karo aur <b>OTP code</b> yahan bhejo:\n"
-                f"<i>(sirf numbers, e.g. 12345)</i>"
+            if not await client.is_user_authorized():
+                await safe_edit(ctx.bot, update.effective_chat.id, wait_id,
+                    "❌ <b>Session valid nahi hai ya expire ho gayi!</b>\n\n"
+                    "session_gen.py dobara chalao aur nayi string bhejo:\n"
+                    "<pre>python3 session_gen.py</pre>")
+                await client.disconnect()
+                return S_SESSION
+
+            me      = await client.get_me()
+            my_name = (
+                f"{me.first_name or ''} {me.last_name or ''}".strip()
+                or me.username or str(me.id)
             )
-            return S_OTP
-        except errors.PhoneNumberInvalidError:
-            await safe_edit(
-                ctx.bot, update.effective_chat.id, wait_msg.message_id,
-                "❌ <b>Phone number invalid hai!</b>\nDobara sahi format mein bhejo:"
+
+            # All good — save and start backup
+            state["client"]      = client
+            state["session_str"] = session_str
+
+            ts_tag     = datetime.now().strftime("%Y%m%d_%H%M%S")
+            backup_dir = BACKUP_ROOT / f"backup_{uid}_{ts_tag}"
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            state["backup_dir"] = backup_dir
+
+            await safe_edit(ctx.bot, update.effective_chat.id, wait_id,
+                f"✅ <b>Login Verified!</b>\n\n"
+                f"👤 <b>{my_name}</b>"
+                + (f" (@{me.username})" if me.username else "")
+                + f"\n🆔 ID: <code>{me.id}</code>\n\n"
+                f"🚀 <b>Backup shuru ho raha hai!</b>\n"
+                f"<i>Thodi der mein progress updates aayenge...</i>"
             )
-            await client.disconnect()
-            return S_PHONE
+
+            task = asyncio.create_task(run_backup(uid, ctx.application))
+            state["task"] = task
+            return ConversationHandler.END
+
         except errors.FloodWaitError as e:
-            await safe_edit(
-                ctx.bot, update.effective_chat.id, wait_msg.message_id,
-                f"⏳ <b>Rate limit!</b> {e.seconds}s wait karo..."
-            )
+            log.info("FloodWait %ss during verify", e.seconds)
             await asyncio.sleep(e.seconds + 2)
         except Exception as e:
             if attempt == 2:
-                await safe_edit(
-                    ctx.bot, update.effective_chat.id, wait_msg.message_id,
-                    f"❌ <b>Connection failed:</b> {e}\n\n"
-                    f"API ID/Hash check karo aur /start se dobara try karo."
-                )
+                await safe_edit(ctx.bot, update.effective_chat.id, wait_id,
+                    f"❌ <b>Verify failed:</b>\n<code>{e}</code>\n\n"
+                    f"Session galat ya API credentials wrong hain.\n"
+                    f"/start se dobara try karo.")
                 await client.disconnect()
                 return ConversationHandler.END
-            await asyncio.sleep(2)
-
-    return S_PHONE
-
-
-async def got_otp(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
-    uid  = update.effective_user.id
-    otp  = update.message.text.strip().replace(" ", "")
-    state = USERS.get(uid, {})
-    client: TelegramClient = state.get("client")
-
-    # Delete OTP message for security
-    try:
-        await update.message.delete()
-    except Exception:
-        pass
-
-    if not client:
-        await ctx.bot.send_message(
-            update.effective_chat.id,
-            "❌ Session expire ho gaya. /start se dobara shuru karo.",
-            parse_mode=ParseMode.HTML,
-        )
-        return ConversationHandler.END
-
-    wait_msg = await ctx.bot.send_message(
-        update.effective_chat.id,
-        "🔐 <b>OTP verify ho raha hai...</b>",
-        parse_mode=ParseMode.HTML,
-    )
-
-    for attempt in range(3):
-        try:
-            await client.sign_in(
-                phone=state["phone"],
-                code=otp,
-                phone_code_hash=state["phone_hash"],
-            )
-            # Login success — start backup
-            await _begin_backup(uid, update.effective_chat.id, wait_msg.message_id, ctx)
-            return ConversationHandler.END
-
-        except errors.SessionPasswordNeededError:
-            await safe_edit(
-                ctx.bot, update.effective_chat.id, wait_msg.message_id,
-                "🔒 <b>2FA detected!</b>\n\n"
-                "Aapke account pe Two-Factor Authentication enabled hai.\n"
-                "Apna <b>cloud password</b> bhejo:\n"
-                "<i>(message delete ho jaayega security ke liye)</i>"
-            )
-            state["otp_verified"] = True
-            return S_2FA
-
-        except errors.PhoneCodeInvalidError:
-            if attempt < 2:
-                await safe_edit(
-                    ctx.bot, update.effective_chat.id, wait_msg.message_id,
-                    f"❌ <b>OTP galat hai!</b> ({attempt+1}/3 attempts)\n"
-                    f"Dobara sahi OTP bhejo:"
-                )
-                return S_OTP
-            else:
-                await safe_edit(
-                    ctx.bot, update.effective_chat.id, wait_msg.message_id,
-                    "❌ <b>3 baar galat OTP!</b>\n/start se dobara try karo."
-                )
-                cleanup_user(uid)
-                return ConversationHandler.END
-
-        except errors.PhoneCodeExpiredError:
-            await safe_edit(
-                ctx.bot, update.effective_chat.id, wait_msg.message_id,
-                "❌ <b>OTP expire ho gaya!</b>\n/start se dobara try karo — naya OTP aayega."
-            )
-            cleanup_user(uid)
-            return ConversationHandler.END
-
-        except errors.FloodWaitError as e:
-            await safe_edit(
-                ctx.bot, update.effective_chat.id, wait_msg.message_id,
-                f"⏳ <b>Rate limit!</b> {e.seconds}s baad automatic retry hoga..."
-            )
-            await asyncio.sleep(e.seconds + 2)
-
-        except Exception as e:
-            await safe_edit(
-                ctx.bot, update.effective_chat.id, wait_msg.message_id,
-                f"❌ <b>Error:</b> {e}\n/start se dobara try karo."
-            )
-            cleanup_user(uid)
-            return ConversationHandler.END
+            await asyncio.sleep(3)
 
     return ConversationHandler.END
-
-
-async def got_2fa(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
-    uid      = update.effective_user.id
-    password = update.message.text.strip()
-    state    = USERS.get(uid, {})
-    client   = state.get("client")
-
-    # Delete password message immediately
-    try:
-        await update.message.delete()
-    except Exception:
-        pass
-
-    if not client:
-        await ctx.bot.send_message(
-            update.effective_chat.id,
-            "❌ Session expire ho gaya. /start se dobara shuru karo.",
-        )
-        return ConversationHandler.END
-
-    wait_msg = await ctx.bot.send_message(
-        update.effective_chat.id,
-        "🔐 <b>2FA password verify ho raha hai...</b>",
-        parse_mode=ParseMode.HTML,
-    )
-
-    for attempt in range(3):
-        try:
-            await client.sign_in(password=password)
-            await _begin_backup(uid, update.effective_chat.id, wait_msg.message_id, ctx)
-            return ConversationHandler.END
-
-        except errors.PasswordHashInvalidError:
-            if attempt < 2:
-                await safe_edit(
-                    ctx.bot, update.effective_chat.id, wait_msg.message_id,
-                    f"❌ <b>2FA password galat hai!</b> ({attempt+1}/3)\n"
-                    f"Dobara sahi password bhejo:"
-                )
-                return S_2FA
-            else:
-                await safe_edit(
-                    ctx.bot, update.effective_chat.id, wait_msg.message_id,
-                    "❌ <b>3 baar galat password!</b>\n/start se dobara try karo."
-                )
-                cleanup_user(uid)
-                return ConversationHandler.END
-
-        except errors.FloodWaitError as e:
-            await asyncio.sleep(e.seconds + 2)
-
-        except Exception as e:
-            await safe_edit(
-                ctx.bot, update.effective_chat.id, wait_msg.message_id,
-                f"❌ <b>Error:</b> {e}\n/start se dobara try karo."
-            )
-            cleanup_user(uid)
-            return ConversationHandler.END
-
-    return ConversationHandler.END
-
-
-async def _begin_backup(uid: int, chat_id: int, msg_id: int, ctx: ContextTypes.DEFAULT_TYPE):
-    """Called after successful login — show success and kick off backup task."""
-    state  = USERS[uid]
-    client = state["client"]
-    me     = await client.get_me()
-    my_name = f"{me.first_name or ''} {me.last_name or ''}".strip() or me.username or str(me.id)
-
-    # Create backup directory
-    ts_tag     = datetime.now().strftime("%Y%m%d_%H%M%S")
-    backup_dir = BACKUP_ROOT / f"backup_{uid}_{ts_tag}"
-    backup_dir.mkdir(parents=True, exist_ok=True)
-    state["backup_dir"] = backup_dir
-
-    await safe_edit(
-        ctx.bot, chat_id, msg_id,
-        f"✅ <b>Login Successful!</b>\n\n"
-        f"👤 <b>Account:</b> {my_name}"
-        + (f" (@{me.username})" if me.username else "")
-        + f"\n🆔 <b>ID:</b> {me.id}\n\n"
-        f"🚀 <b>Backup shuru ho raha hai...</b>\n"
-        f"<i>Main progress update karta rahunga.</i>"
-    )
-
-    # Fire and forget backup task
-    task = asyncio.create_task(run_backup(uid, ctx.application))
-    state["task"] = task
 
 
 async def cmd_cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
     uid = update.effective_user.id
-    state = USERS.get(uid, {})
-    task  = state.get("task")
-    if task and not task.done():
-        task.cancel()
-    cleanup_user(uid)
+    t   = USERS.get(uid, {}).get("task")
+    if t and not t.done():
+        t.cancel()
+    cleanup(uid)
     await update.message.reply_text(
-        "❌ <b>Backup cancel kar diya gaya.</b>\n/start se dobara shuru karo.",
+        "❌ <b>Cancel kar diya.</b>\n/start se dobara shuru karo.",
         parse_mode=ParseMode.HTML,
     )
     return ConversationHandler.END
@@ -818,19 +714,17 @@ async def cmd_status(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     uid   = update.effective_user.id
     state = USERS.get(uid)
     if not state:
-        await update.message.reply_text("Koi backup chal nahi raha. /start se shuru karo.")
+        await update.message.reply_text(
+            "Koi backup nahi chal raha.\n/start se shuru karo.")
         return
     task = state.get("task")
-    if task:
-        if task.done():
-            status = "✅ Complete (ya error hua)"
-        else:
-            status = "⚡ Chal raha hai..."
+    if task and not task.done():
+        status = "⚡ <b>Chal raha hai...</b>"
     else:
-        status = "⏳ Login ho raha hai..."
+        status = "✅ Done"
     await update.message.reply_text(
-        f"📊 <b>Backup Status:</b> {status}\n"
-        f"📁 Folder: <code>{state.get('backup_dir', 'N/A')}</code>",
+        f"📊 Status: {status}\n"
+        f"📁 <code>{state.get('backup_dir', 'N/A')}</code>",
         parse_mode=ParseMode.HTML,
     )
 
@@ -839,43 +733,50 @@ async def cmd_help(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "📖 <b>Commands:</b>\n\n"
         "/start — Naya backup shuru karo\n"
-        "/status — Current backup ka status dekho\n"
-        "/cancel — Backup rok do\n"
+        "/status — Current backup ka status\n"
+        "/cancel — Backup band karo\n"
         "/help — Yeh message\n\n"
-        "❓ <b>API ID/Hash kahan milega?</b>\n"
-        "→ https://my.telegram.org/apps",
+        "📌 <b>Pehli baar setup:</b>\n"
+        "1. https://my.telegram.org/apps → API ID + Hash lo\n"
+        "2. Apne phone pe <code>session_gen.py</code> chalao\n"
+        "3. /start karo aur details bhejo\n\n"
+        "❓ <b>Problem?</b> /cancel karke /start se dobara try karo.",
         parse_mode=ParseMode.HTML,
     )
 
 
-async def fallback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+async def unknown_msg(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "Yeh command nahi pehchani. /cancel se reset karo ya continue karo.",
+        "Samajh nahi aaya. /help dekho ya /start se shuru karo.",
         parse_mode=ParseMode.HTML,
     )
-    return ConversationHandler.END
 
 
-# ═══════════════════════════════════════════════════════════════════════════════
-#  BOT STARTUP
-# ═══════════════════════════════════════════════════════════════════════════════
+# ══════════════════════════════════════════════════════════════════════════════
+#  APP SETUP & MAIN
+# ══════════════════════════════════════════════════════════════════════════════
 
 def build_app() -> Application:
-    app = Application.builder().token(BOT_TOKEN).build()
+    app = (
+        Application.builder()
+        .token(BOT_TOKEN)
+        .read_timeout(30)
+        .write_timeout(30)
+        .connect_timeout(30)
+        .pool_timeout(30)
+        .build()
+    )
 
     conv = ConversationHandler(
         entry_points=[CommandHandler("start", cmd_start)],
         states={
-            S_API_ID:   [MessageHandler(filters.TEXT & ~filters.COMMAND, got_api_id)],
-            S_API_HASH: [MessageHandler(filters.TEXT & ~filters.COMMAND, got_api_hash)],
-            S_PHONE:    [MessageHandler(filters.TEXT & ~filters.COMMAND, got_phone)],
-            S_OTP:      [MessageHandler(filters.TEXT & ~filters.COMMAND, got_otp)],
-            S_2FA:      [MessageHandler(filters.TEXT & ~filters.COMMAND, got_2fa)],
+            S_API_ID:  [MessageHandler(filters.TEXT & ~filters.COMMAND, got_api_id)],
+            S_API_HASH:[MessageHandler(filters.TEXT & ~filters.COMMAND, got_api_hash)],
+            S_SESSION: [MessageHandler(filters.TEXT & ~filters.COMMAND, got_session)],
         },
         fallbacks=[
             CommandHandler("cancel", cmd_cancel),
             CommandHandler("start",  cmd_start),
-            MessageHandler(filters.COMMAND, fallback_handler),
         ],
         allow_reentry=True,
         per_user=True,
@@ -885,22 +786,26 @@ def build_app() -> Application:
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("help",   cmd_help))
     app.add_handler(CommandHandler("cancel", cmd_cancel))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, unknown_msg))
 
     return app
 
 
 def main():
     if BOT_TOKEN == "YOUR_BOT_TOKEN_HERE":
-        print("❌  BOT_TOKEN set nahi hai!")
-        print("   Run:  export BOT_TOKEN='your_token_here'")
-        print("   Ya:   .env file mein likho")
+        print("\n❌  BOT_TOKEN set nahi hai!")
+        print("   Run:  export BOT_TOKEN='1234567890:AAFxxx...'")
+        print("   Ya:   BOT_TOKEN='...' python3 bot.py\n")
         return
 
-    log.info("🤖 Backup Bot starting...")
+    log.info("🤖 Telegram Backup Bot v4.0 starting...")
+    log.info("📁 Backup dir: %s", BACKUP_ROOT.resolve())
+    log.info("📁 Session dir: %s", SESSION_DIR.resolve())
+
     app = build_app()
-    log.info("✅ Bot running — Ctrl+C to stop")
+    log.info("✅ Bot is running — press Ctrl+C to stop\n")
     app.run_polling(
-        allowed_updates=["message", "callback_query"],
+        allowed_updates=["message"],
         drop_pending_updates=True,
     )
 

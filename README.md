@@ -1,135 +1,71 @@
-# 🤖 Telegram Backup Bot — Setup Guide
+# Telegram Backup Bot — Setup Guide
 
-## VPS pe setup karo (5 minutes)
+## Ye karo sirf EK BAAR
 
-### Step 1 — Files upload karo
+### Step 1 — Apne PHONE (Termux) ya LOCAL PC pe chalao
+
 ```bash
-scp bot.py requirements.txt user@your-vps-ip:~/tgbackup/
-ssh user@your-vps-ip
-cd ~/tgbackup
+pip install telethon
+python3 session_gen.py
 ```
 
-### Step 2 — Python environment
+API ID, Hash, Phone, OTP daal do → ek lambi string milegi jaise:
+```
+1BVtsOKABu3Hj9fX2mN....(200+ characters)
+```
+Woh copy karke rakho.
+
+---
+
+### Step 2 — VPS pe bot setup
+
 ```bash
+# Files upload karo (bot.py, requirements.txt)
+scp bot.py requirements.txt user@your-vps:~/tgbackup/
+ssh user@your-vps
+cd ~/tgbackup
+
+# Install
 python3 -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt
-```
 
-### Step 3 — BotFather se Bot Token lo
-1. Telegram pe @BotFather open karo
-2. `/newbot` bhejo
-3. Naam aur username do
-4. Token copy karo (aise dikhega: `7123456789:AAF...`)
+# BotFather se token lo (@BotFather → /newbot)
+export BOT_TOKEN="7123456789:AAFxxxxxxxxxxxxxxxxx"
 
-### Step 4 — Token set karo
-```bash
-export BOT_TOKEN="7123456789:AAFxxxxxxxxxxx"
-```
-
-Ya permanent ke liye:
-```bash
-echo 'export BOT_TOKEN="7123456789:AAFxxxxxxxxxxx"' >> ~/.bashrc
-source ~/.bashrc
-```
-
-### Step 5 — Bot chalao
-```bash
-python3 bot.py
-```
-
----
-
-## Background mein run karo (recommended)
-
-### Option A — screen (simple)
-```bash
+# Background mein chalao
 screen -S tgbot
 python3 bot.py
-# Ctrl+A then D to detach
-# screen -r tgbot to reattach
-```
-
-### Option B — systemd service (best for VPS)
-```bash
-sudo nano /etc/systemd/system/tgbackup.service
-```
-Paste karo:
-```ini
-[Unit]
-Description=Telegram Backup Bot
-After=network.target
-
-[Service]
-Type=simple
-User=YOUR_USERNAME
-WorkingDirectory=/home/YOUR_USERNAME/tgbackup
-Environment=BOT_TOKEN=YOUR_TOKEN_HERE
-ExecStart=/home/YOUR_USERNAME/tgbackup/venv/bin/python3 bot.py
-Restart=on-failure
-RestartSec=10
-
-[Install]
-WantedBy=multi-user.target
-```
-```bash
-sudo systemctl daemon-reload
-sudo systemctl enable tgbackup
-sudo systemctl start tgbackup
-sudo systemctl status tgbackup
-```
-
-### Option C — nohup (quick)
-```bash
-nohup python3 bot.py > bot.log 2>&1 &
-echo "PID: $!"
+# Ctrl+A + D → detach
 ```
 
 ---
 
-## Bot use kaise karein
+### Step 3 — Bot use karo
 
 ```
-/start   → Backup shuru karo
-           Bot poochega: API ID → API Hash → Phone → OTP → (2FA agar ho)
-           Phir automatically backup shuru ho jaayega
-
-/status  → Backup ka progress dekho
-
-/cancel  → Backup rok do
-
-/help    → Commands list
+/start
+→ API ID bhejo
+→ API Hash bhejo  
+→ StringSession bhejo (session_gen.py se mili thi)
+→ Backup automatically shuru ho jaayega!
+→ ZIP file milegi jab done ho
 ```
-
-## API ID/Hash kahan milega?
-1. https://my.telegram.org/apps pe jao
-2. Login karo
-3. "API development tools" click karo
-4. App create karo
-5. `api_id` aur `api_hash` copy karo
 
 ---
 
-## Important Notes
+## Agar ZIP > 50MB ho (bada account)
 
-- **ZIP > 50MB**: Agar backup bahut bada ho toh bot ZIP send nahi kar payega.
-  File VPS pe save rahegi, `scp` se download karo.
-- **Sessions**: `sessions/` folder mein save hoti hain — dobara login nahi karna
-- **Backups**: `backups/` folder mein save hoti hain
-- **Logs**: `nohup.out` ya `bot.log` mein dekho agar koi issue ho
+Bot bata dega. Tab VPS se manually download karo:
+```bash
+scp user@your-vps:~/tgbackup/backups/backup_*.zip ~/Desktop/
+```
 
-## File Structure
-```
-~/tgbackup/
-├── bot.py
-├── requirements.txt
-├── sessions/
-│   └── user_123456789.session
-└── backups/
-    └── backup_123456789_20250522_143022/
-        ├── INDEX.json
-        ├── 0001_Friend_Name/
-        │   ├── messages.json
-        │   └── messages.txt
-        └── ...
-```
+## Common Issues
+
+| Problem | Fix |
+|---------|-----|
+| "Session invalid" | session_gen.py dobara chalao |
+| Bot respond nahi kar raha | `screen -r tgbot` se logs dekho |
+| ZIP nahi aayi | /status check karo, ya VPS pe `backups/` folder dekho |
+| Bot token error | BOT_TOKEN env variable sahi set hai? |
